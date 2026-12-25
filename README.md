@@ -2,7 +2,6 @@
 
 [![CI](https://github.com/shashankd06/PacketWarden-Python-Firewall-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/shashankd06/PacketWarden-Python-Firewall-Engine/actions)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)
-![Coverage](https://img.shields.io/badge/coverage-92%25-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
 **PacketWarden** is an offline packet capture (`.pcap`/`.pcapng`) analysis tool, stateful firewall rule engine, and network intrusion detection system built with Python and Scapy.
@@ -12,6 +11,45 @@ Designed for systems, infrastructure, and network security roles, PacketWarden d
 > **Offline Inspection Only:** PacketWarden strictly inspects capture files. It does not sniff live traffic, send packets, or access the external network at runtime.
 
 ---
+
+## Getting Started
+
+### Installation
+Python 3.11+ is required.
+
+```bash
+git clone https://github.com/shashankd06/PacketWarden-Python-Firewall-Engine.git
+cd PacketWarden-Python-Firewall-Engine
+python -m pip install -e .
+```
+
+### Quick Run
+Analyze the included sample capture with the example ruleset:
+
+```bash
+python -m packetwarden analyze examples/sample_capture.pcap --rules examples/rules.txt --report out.json
+```
+
+The sample produces 24 simulated allows, 17 denies and one high-severity alert.
+Exit status 1 means a high-severity alert fired. The report is still written.
+Status 0 means no high-severity alerts and status 2 indicates an analysis or usage error.
+
+Add `--explain` to stream decisions to the terminal. Packet numbers refer to the
+original capture, including gaps for skipped frames. Rule numbers refer to the rules file.
+
+```text
+Packet 1 ALLOW (rule line 6)
+Packet 2 ALLOW (stateful reply)
+Packet 3 ALLOW (rule line 6)
+```
+
+The tracker observes denied TCP attempts for detection. Only a permitted opening SYN
+authorizes stateful replies. If a capture starts mid-connection, stateful mode denies
+untracked TCP packets until a valid opening SYN appears. Use `--no-stateful` to
+evaluate each packet against the rules alone. Without a rules file the default is
+ALLOW. With a rules file the default is DENY unless overridden by a DEFAULT line.
+
+[View the sample JSON report](examples/sample_report.json)
 
 ## Architecture
 
@@ -41,7 +79,7 @@ In stateless firewalls, permitting an outbound connection requires opening high-
 1. Bidirectional traffic is normalized into an order-independent canonical 5-tuple key: `(proto, min(ip1, ip2), min_port, max(ip1, ip2), max_port)`.
 2. Outbound traffic initiated according to local policy transitions through a finite state machine:
    `NEW` (SYN seen) &rarr; `SYN_RECEIVED` (SYN-ACK) &rarr; `ESTABLISHED` (Handshake ACK) &rarr; `CLOSING` (FIN) &rarr; `CLOSED` (FIN-ACK / RST).
-3. **Stateful Filtering Rule:** Reply traffic from an established or closing connection initiated in an allowed direction is automatically permitted.
+3. **Stateful Filtering Rule:** Reply traffic from a pending, established or closing connection initiated in an allowed direction is automatically permitted.
 4. **Unsolicited Drop:** Any inbound non-SYN packet (e.g. unsolicited `ACK`, `FIN`, or data) that has no corresponding state in the tracking table is dropped as an unsolicited packet.
 
 ```mermaid
@@ -81,73 +119,28 @@ PacketWarden features 3 streaming detectors using sliding windows backed by `col
 
 ---
 
-## Getting Started
-
-### Installation
-Python 3.11+ is required.
-
-```bash
-git clone https://github.com/shashank/packetwarden.git
-cd packetwarden
-pip install -e .
-```
-
-### Quick Run
-Analyze the included sample capture with the example ruleset:
-
-```bash
-python -m packetwarden analyze examples/sample_capture.pcap --rules examples/rules.txt --report out.json
-```
-
-Output:
-```text
-======================================================================
-                  PACKETWARDEN ANALYSIS REPORT                  
-======================================================================
-Capture File: examples/sample_capture.pcap
-Packets Processed: 41 / 41 (Non-IP: 0, Malformed: 0)
-----------------------------------------------------------------------
-FIREWALL EVALUATION:
-  Allowed Packets:        24
-  Blocked Packets:        17
-  Stateful Flow Matches:  9
-  Rule Match Breakdown:
-    - [  10] ALLOW tcp 192.168.1.0/24:any -> any:80,443
-    - [   4] ALLOW udp 192.168.1.0/24:any -> 8.8.8.8:53
-    - [   1] ALLOW icmp 192.168.1.0/24:any -> any:any
-----------------------------------------------------------------------
-TRAFFIC PROFILE (TOP TALKERS):
-  Top Sources:      203.0.113.55 (17), 93.184.216.34 (5), 192.168.1.15 (4), 8.8.8.8 (4)
-  Top Destinations: 192.168.1.1 (17), 93.184.216.34 (10), 8.8.8.8 (4), 192.168.1.15 (4)
-  Top Dst Ports:    443 (10), 53 (4), 40000 (1), 40001 (1)
-----------------------------------------------------------------------
-CONNECTION TRACKING:
-  Active States in Table:  22
-  Expired Flow States:     4
-----------------------------------------------------------------------
-SECURITY ALERTS DETECTED (1 total):
-  1. [HIGH]   PortScanDetector from 203.0.113.55 at t=1700000025.75s
-     Details: SYN Port Scan detected: 203.0.113.55 targeted 15 distinct ports across 1 hosts within 10.0s (SYN ratio: 100%).
-======================================================================
-```
-
----
-
 ## Performance & Benchmark
 
-Benchmark executed on Windows, Python 3.14 on an offline synthesized capture:
-- **Measured Packets:** 10,000 packets
-- **Processing Time:** 115.04 seconds
-- **Throughput:** **86.9 packets/second** (pure Python Scapy parsing + flow tracking + 3 sliding-window detectors)
+Run `python benchmark.py` from the repository root. Each workload uses 3,000 packets.
+The table shows median throughput from three full analysis runs on Linux with
+Python 3.13.13, excluding capture generation. Both revisions used the same benchmark script.
+
+| Workload | Before (737be2d) | Deadline queue |
+| --- | ---: | ---: |
+| Distinct TCP SYNs | 936.8 packets/s | 5,160.1 packets/s |
+| One TCP handshake followed by repeated ACKs | 5,487.7 packets/s | 5,417.4 packets/s |
+
+The queue avoids scanning every active connection on each packet. Its largest gain
+here was on the growing table. The single-flow workload was 1.3% slower in this run.
 
 ---
 
 ## Threat Model and Limitations
 
-### What PacketWarden Detects / Protects:
-- Enforces strict egress/ingress IP and port access control policies.
-- Automatically permits legitimate return flows without opening permanent inbound holes.
-- Drops out-of-order unsolicited packets lacking established state.
+### What PacketWarden Simulates and Detects:
+- Simulates egress/ingress IP and port access control policies.
+- Classifies replies to admitted flows as stateful matches.
+- Reports untracked TCP replies as denied in stateful mode.
 - Identifies scanning sweeps, SYN flood half-open volumetric attacks, and DNS tunneling/exfiltration.
 
 ### Known Limitations:

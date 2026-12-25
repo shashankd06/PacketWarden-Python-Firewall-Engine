@@ -227,3 +227,17 @@ def test_udp_flow_refresh_on_new_traffic():
     key = FlowKey.from_endpoints("udp", "10.0.0.1", 1234, "10.0.0.2", 5678)
     assert key in tracker.table
 
+
+
+def test_refreshed_deadlines_and_capacity():
+    tracker = ConnectionTracker(max_table_size=1, tcp_syn_timeout=5)
+    client, server = "192.168.1.10", "10.0.0.1"
+    for second in range(100):
+        tracker.process_packet(make_pkt(second, client, server, 50000, 80, "S"))
+    tracker.process_packet(make_pkt(101, client, server, 50001, 80, "A"))
+    tracker.cleanup_expired(104)
+    assert len(tracker.table) == 1
+    assert tracker.evicted_count == 0
+    tracker.cleanup_expired(104.01)
+    assert not tracker.table
+    assert tracker.expired_count == 1

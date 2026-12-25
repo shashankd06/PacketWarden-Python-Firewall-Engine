@@ -221,3 +221,28 @@ def test_tcp_stateful_handshake_and_unsolicited_reply():
         for p in (pcap_path, rules_path):
             if os.path.exists(p):
                 os.remove(p)
+
+
+def test_denied_handshake_and_explanations(tmp_path, capsys):
+    from scapy.utils import wrpcap
+
+    capture = str(tmp_path / "handshake.pcap")
+    rules = tmp_path / "policy.txt"
+    wrpcap(capture, make_tcp_handshake())
+    rules.write_text("DEFAULT DENY\nDENY tcp any:any -> any:80\n")
+    args = ["analyze", capture, "--rules", str(rules), "--explain"]
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert "Packet 1 DENY (rule line 2)" in output
+    assert "Packet 2 DENY (default policy)" in output
+    assert "Blocked Packets:        3" in output
+
+    rules.write_text("DEFAULT DENY\nALLOW tcp any:any -> any:80\n")
+    assert main(args) == 0
+    assert "Packet 2 ALLOW (stateful reply)" in capsys.readouterr().out
+
+    wrpcap(capture, make_tcp_handshake()[2:])
+    assert main(args) == 0
+    assert "Packet 1 DENY (untracked TCP)" in capsys.readouterr().out
+    assert main(args + ["--no-stateful"]) == 0
+    assert "Packet 1 ALLOW (rule line 2)" in capsys.readouterr().out

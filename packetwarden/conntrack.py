@@ -15,9 +15,11 @@ Stateful filtering principle:
   packets and are dropped.
 """
 
+import heapq
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
+from itertools import count
 
 from packetwarden.models import PacketInfo
 
@@ -69,6 +71,7 @@ class TcpConnection:
     bytes_count: int = 0
     fin_initiator: bool = False
     fin_responder: bool = False
+    admitted: bool = False
 
     def is_from_initiator(self, src_ip: str, src_port: int) -> bool:
         return src_ip == self.initiator_ip and src_port == self.initiator_port
@@ -116,27 +119,37 @@ class ConnectionTracker:
         self.expired_count: int = 0
         self.evicted_count: int = 0
 
+        self._deadlines: list[tuple[float, int, FlowKey]] = []
+        self._sequence = count()  # Break ties without comparing FlowKey objects.
+
+    def _deadline(self, flow: Flow) -> float:
+        if isinstance(flow, TcpConnection):
+            pending = flow.state in (TcpState.NEW, TcpState.SYN_RECEIVED)
+            timeout = self.tcp_syn_timeout if pending else self.idle_timeout
+        else:
+            dns = 53 in (flow.initiator_port, flow.responder_port)
+            timeout = self.udp_dns_timeout if dns else self.udp_idle_timeout
+        return flow.last_seen + timeout
+
+    def _schedule(self, flow: Flow) -> None:
+        entry = (self._deadline(flow), next(self._sequence), flow.key)
+        heapq.heappush(self._deadlines, entry)
+        # Bound stale entries from frequent refreshes and LRU evictions.
+        if len(self._deadlines) > 2 * len(self.table) + 64:
+            self._deadlines = [
+                (self._deadline(item), next(self._sequence), item.key)
+                for item in self.table.values()
+            ]
+            heapq.heapify(self._deadlines)
+
     def cleanup_expired(self, current_time: float) -> None:
-        """Evict flows that exceeded idle timeouts relative to packet timestamp."""
-        keys_to_remove: list[FlowKey] = []
-        for key, flow in self.table.items():
-            if isinstance(flow, TcpConnection):
-                timeout = (
-                    self.tcp_syn_timeout
-                    if flow.state in (TcpState.NEW, TcpState.SYN_RECEIVED)
-                    else self.idle_timeout
-                )
-            else:  # UdpFlow
-                # Shorter timeout for DNS queries/replies (port 53)
-                is_dns = flow.initiator_port == 53 or flow.responder_port == 53
-                timeout = self.udp_dns_timeout if is_dns else self.udp_idle_timeout
-
-            if current_time - flow.last_seen > timeout:
-                keys_to_remove.append(key)
-
-        for key in keys_to_remove:
-            del self.table[key]
-            self.expired_count += 1
+        """Expire only past deadlines, ignoring obsolete timers for refreshed flows."""
+        while self._deadlines and self._deadlines[0][0] < current_time:
+            deadline, _, key = heapq.heappop(self._deadlines)
+            flow = self.table.get(key)
+            if flow is not None and self._deadline(flow) == deadline:
+                del self.table[key]
+                self.expired_count += 1
 
     def create_udp_flow(self, pkt: PacketInfo) -> UdpFlow | None:
         """Create a new UDP flow entry when an outbound packet is allowed by policy."""
@@ -155,6 +168,7 @@ class ConnectionTracker:
                 flow.last_seen = pkt.timestamp
                 flow.packets_count += 1
                 flow.bytes_count += pkt.length
+                self._schedule(flow)
                 return flow
 
         # Enforce max capacity by evicting oldest item (LRU)
@@ -173,6 +187,7 @@ class ConnectionTracker:
             bytes_count=pkt.length,
         )
         self.table[key] = flow
+        self._schedule(flow)
         return flow
 
     def process_packet(
@@ -208,6 +223,7 @@ class ConnectionTracker:
             flow.packets_count += 1
             flow.bytes_count += pkt.length
             is_reply = not flow.is_from_initiator(pkt.src_ip, pkt.src_port)
+            self._schedule(flow)
             return flow, is_reply
 
         # Handle TCP packets
@@ -223,29 +239,26 @@ class ConnectionTracker:
         flow = self.table.get(key)
 
         if flow is None:
+            if not has_syn or has_ack or has_rst or has_fin:
+                return None, False
             # Enforce max capacity by evicting oldest item (LRU)
             if len(self.table) >= self.max_table_size:
                 self.table.popitem(last=False)
                 self.evicted_count += 1
 
-            # Only a pure SYN (no ACK, no RST, no FIN) can legitimately initiate a new connection
-            if has_syn and not has_ack and not has_rst:
-                conn = TcpConnection(
-                    key=key,
-                    initiator_ip=pkt.src_ip,
-                    initiator_port=pkt.src_port,
-                    responder_ip=pkt.dst_ip,
-                    responder_port=pkt.dst_port,
-                    state=TcpState.NEW,
-                    last_seen=pkt.timestamp,
-                    bytes_count=pkt.length,
-                )
-                self.table[key] = conn
-                return conn, False
-
-            # If it's not a SYN (e.g. unsolicited ACK, FIN, or data without prior state),
-            # it is untracked and dropped by stateful inspection.
-            return None, False
+            conn = TcpConnection(
+                key=key,
+                initiator_ip=pkt.src_ip,
+                initiator_port=pkt.src_port,
+                responder_ip=pkt.dst_ip,
+                responder_port=pkt.dst_port,
+                state=TcpState.NEW,
+                last_seen=pkt.timestamp,
+                bytes_count=pkt.length,
+            )
+            self.table[key] = conn
+            self._schedule(conn)
+            return conn, False
 
         # Existing connection: Move to MRU position
         if not isinstance(flow, TcpConnection):
@@ -261,10 +274,7 @@ class ConnectionTracker:
         # RST aborts the connection immediately
         if has_rst:
             conn.state = TcpState.CLOSED
-            return conn, is_reply
-
-        # State transitions
-        if conn.state == TcpState.NEW:
+        elif conn.state == TcpState.NEW:
             # Expecting SYN-ACK from responder
             if is_reply and has_syn and has_ack:
                 conn.state = TcpState.SYN_RECEIVED
@@ -300,4 +310,5 @@ class ConnectionTracker:
             if conn.fin_initiator and conn.fin_responder and has_ack:
                 conn.state = TcpState.CLOSED
 
+        self._schedule(conn)
         return conn, is_reply

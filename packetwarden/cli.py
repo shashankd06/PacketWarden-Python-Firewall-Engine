@@ -3,9 +3,10 @@
 import argparse
 import sys
 from collections import Counter
+from typing import TextIO
 
 from packetwarden.config import WardenConfig
-from packetwarden.conntrack import ConnectionTracker, TcpState
+from packetwarden.conntrack import ConnectionTracker, TcpConnection, TcpState, UdpFlow
 from packetwarden.detectors.base import Alert
 from packetwarden.detectors.dns import DnsAnomalyDetector
 from packetwarden.detectors.portscan import PortScanDetector
@@ -19,6 +20,7 @@ def run_analysis(
     pcap_path: str,
     rules_path: str | None = None,
     config: WardenConfig | None = None,
+    explain: TextIO | None = None,
 ) -> WardenReport:
     """Run full PacketWarden inspection pipeline over a pcap file."""
     if config is None:
@@ -73,80 +75,45 @@ def run_analysis(
         # 1. Stateful connection tracking
         conn, is_reply = conntrack.process_packet(pkt)
 
-        # 2. Firewall evaluation
-        # In stateful mode: established bidirectional reply traffic initiated lawfully is permitted.
-        # However, unsolicited inbound non-SYN packets without prior connection state are dropped.
-        # For UDP: replies matching an active flow are permitted; otherwise evaluate rules and create flow on ALLOW.
-        if config.stateful_mode and pkt.is_tcp:
-            if conn is not None and is_reply and conn.state in (
-                TcpState.SYN_RECEIVED,
-                TcpState.ESTABLISHED,
-                TcpState.CLOSING,
-            ):
-                firewall_stats.allowed_count += 1
+        # Detectors see all observed TCP flows. Only admitted flows authorize replies.
+        tcp_reply = (
+            isinstance(conn, TcpConnection)
+            and conn.admitted
+            and is_reply
+            and conn.state in (TcpState.SYN_RECEIVED, TcpState.ESTABLISHED, TcpState.CLOSING)
+        )
+        if config.stateful_mode and (tcp_reply or isinstance(conn, UdpFlow)):
+            action = "ALLOW"
+            reason = "stateful reply" if is_reply else "active UDP flow"
+            if is_reply:
                 firewall_stats.stateful_permitted_replies += 1
-            elif conn is None and ("A" in pkt.tcp_flag_set or "F" in pkt.tcp_flag_set):
-                # Unsolicited reply / rogue packet without state
-                firewall_stats.blocked_count += 1
-                firewall_stats.default_policy_hits["STATEFUL_UNSOLICITED_DROP"] = (
-                    firewall_stats.default_policy_hits.get("STATEFUL_UNSOLICITED_DROP", 0) + 1
-                )
-            else:
-                action, rule = rule_engine.evaluate(pkt)
-                if action == "ALLOW":
-                    firewall_stats.allowed_count += 1
-                else:
-                    firewall_stats.blocked_count += 1
-
-                if rule is not None:
-                    firewall_stats.rule_hits[rule.raw_text] = (
-                        firewall_stats.rule_hits.get(rule.raw_text, 0) + 1
-                    )
-                else:
-                    firewall_stats.default_policy_hits[rule_engine.default_action] = (
-                        firewall_stats.default_policy_hits.get(rule_engine.default_action, 0) + 1
-                    )
-        elif config.stateful_mode and pkt.is_udp:
-            if conn is not None and is_reply:
-                # Reply to an established/active outbound UDP flow
-                firewall_stats.allowed_count += 1
-                firewall_stats.stateful_permitted_replies += 1
-            elif conn is not None and not is_reply:
-                # Outbound packet on existing active flow
-                firewall_stats.allowed_count += 1
-            else:
-                # No active flow: evaluate against firewall rules
-                action, rule = rule_engine.evaluate(pkt)
-                if action == "ALLOW":
-                    firewall_stats.allowed_count += 1
-                    # Outbound packet permitted by rules creates a new UDP flow
-                    conntrack.create_udp_flow(pkt)
-                else:
-                    firewall_stats.blocked_count += 1
-
-                if rule is not None:
-                    firewall_stats.rule_hits[rule.raw_text] = (
-                        firewall_stats.rule_hits.get(rule.raw_text, 0) + 1
-                    )
-                else:
-                    firewall_stats.default_policy_hits[rule_engine.default_action] = (
-                        firewall_stats.default_policy_hits.get(rule_engine.default_action, 0) + 1
-                    )
+        elif config.stateful_mode and pkt.is_tcp and conn is None:
+            action = "DENY"
+            reason = "untracked TCP"
+            hits = firewall_stats.default_policy_hits
+            hits["STATEFUL_UNSOLICITED_DROP"] = hits.get("STATEFUL_UNSOLICITED_DROP", 0) + 1
         else:
             action, rule = rule_engine.evaluate(pkt)
-            if action == "ALLOW":
-                firewall_stats.allowed_count += 1
+            if rule is None:
+                reason = "default policy"
+                hits = firewall_stats.default_policy_hits
+                hits[action] = hits.get(action, 0) + 1
             else:
-                firewall_stats.blocked_count += 1
+                reason = f"rule line {rule.line_num}"
+                hits = firewall_stats.rule_hits
+                hits[rule.raw_text] = hits.get(rule.raw_text, 0) + 1
 
-            if rule is not None:
-                firewall_stats.rule_hits[rule.raw_text] = (
-                    firewall_stats.rule_hits.get(rule.raw_text, 0) + 1
-                )
-            else:
-                firewall_stats.default_policy_hits[rule_engine.default_action] = (
-                    firewall_stats.default_policy_hits.get(rule_engine.default_action, 0) + 1
-                )
+            if isinstance(conn, TcpConnection) and conn.packets_count == 1:
+                conn.admitted = action == "ALLOW"
+            if config.stateful_mode and pkt.is_udp and action == "ALLOW":
+                conntrack.create_udp_flow(pkt)
+
+        if action == "ALLOW":
+            firewall_stats.allowed_count += 1
+        else:
+            firewall_stats.blocked_count += 1
+        if explain is not None:
+            print(f"Packet {parser.stats.total_packets} {action} ({reason})", file=explain)
 
         # 3. Detectors evaluation
         for detector in detectors:
@@ -180,6 +147,9 @@ def main(argv: list[str] | None = None) -> int:
     analyze_parser.add_argument("--rules", help="Path to firewall rules text file", default=None)
     analyze_parser.add_argument("--report", help="Path to output JSON report file", default=None)
     analyze_parser.add_argument(
+        "--explain", action="store_true", help="Print each simulated verdict and reason"
+    )
+    analyze_parser.add_argument(
         "--no-stateful",
         action="store_true",
         help="Disable stateful connection tracking for firewall rules",
@@ -190,7 +160,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "analyze":
         config = WardenConfig(stateful_mode=not args.no_stateful)
         try:
-            report = run_analysis(pcap_path=args.pcap, rules_path=args.rules, config=config)
+            report = run_analysis(
+                args.pcap, args.rules, config, explain=sys.stdout if args.explain else None
+            )
         except Exception as exc:  # noqa: BLE001
             sys.stderr.write(f"Error during analysis: {exc}\n")
             return 2

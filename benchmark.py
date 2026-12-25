@@ -2,13 +2,14 @@
 
 import os
 import time
+from statistics import median
+from tempfile import TemporaryDirectory
 
 from scapy.layers.inet import IP, TCP
 from scapy.layers.l2 import Ether
 from scapy.utils import wrpcap
 
 from packetwarden.cli import run_analysis
-from packetwarden.config import WardenConfig
 from tests.helpers import make_dns_query, make_icmp_echo, make_tcp_handshake
 
 
@@ -73,43 +74,41 @@ def generate_sample_pcap(path: str) -> None:
     print(f"Generated sample capture: {path} ({len(packets)} packets, {os.path.getsize(path)} bytes)")
 
 
-def benchmark_throughput(num_packets: int = 10_000) -> None:
-    """Benchmark raw packet processing throughput (packets/sec)."""
-    temp_bench_pcap = "temp_bench.pcap"
-    print(f"Synthesizing {num_packets} packets for performance benchmark...")
-
-    packets = []
-    base_t = 1000.0
-    for i in range(num_packets):
-        # Mix of TCP SYNs, ACKs, and UDP queries
-        pkt = (
-            Ether()
-            / IP(src=f"10.0.{i % 250}.{(i // 250) % 250}", dst="192.168.1.1")
-            / TCP(sport=1024 + (i % 60000), dport=80, flags="S")
-        )
-        pkt.time = base_t + (i * 0.001)
-        packets.append(pkt)
-
-    wrpcap(temp_bench_pcap, packets)
-    file_size_mb = os.path.getsize(temp_bench_pcap) / (1024 * 1024)
-    print(f"Bench PCAP generated ({file_size_mb:.2f} MB). Running analysis pipeline...")
-
-    config = WardenConfig()
-    start_time = time.perf_counter()
-    report = run_analysis(temp_bench_pcap, config=config)
-    elapsed = time.perf_counter() - start_time
-
-    pps = report.parse_stats.parsed_packets / elapsed
-    print("\nBENCHMARK RESULTS:")
-    print(f"  Total Packets:    {report.parse_stats.parsed_packets}")
-    print(f"  Elapsed Time:     {elapsed:.3f} seconds")
-    print(f"  Throughput:       {pps:.1f} packets/second")
-
-    if os.path.exists(temp_bench_pcap):
-        os.remove(temp_bench_pcap)
+def benchmark_throughput(num_packets: int = 3000) -> None:
+    """Measure the full analysis pipeline, excluding capture generation."""
+    if num_packets < 3:
+        raise ValueError("Need at least three packets for a TCP handshake")
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "benchmark.pcap")
+        for workload in ("distinct SYNs", "established TCP"):
+            if workload == "distinct SYNs":
+                packets = []
+                for i in range(num_packets):
+                    packet = (
+                        Ether()
+                        / IP(src=f"10.0.{i % 250}.{(i // 250) % 250}", dst="192.168.1.1")
+                        / TCP(sport=1024 + i % 60000, dport=80, flags="S")
+                    )
+                    packet.time = 1000 + i * 0.001
+                    packets.append(packet)
+            else:
+                packets = make_tcp_handshake()
+                for i in range(num_packets - 3):
+                    packet = packets[2].copy()
+                    packet.time = 1000.03 + i * 0.001
+                    packets.append(packet)
+            for packet in packets:
+                packet[Ether].src = "02:00:00:00:00:01"
+                packet[Ether].dst = "ff:ff:ff:ff:ff:ff"
+            wrpcap(path, packets)
+            timings = []
+            for _ in range(3):
+                start = time.perf_counter()
+                report = run_analysis(path)
+                timings.append(time.perf_counter() - start)
+                assert report.parse_stats.parsed_packets == num_packets
+            print(f"{workload} ({num_packets} packets): {num_packets / median(timings):.1f} pps")
 
 
 if __name__ == "__main__":
-    sample_path = os.path.join("examples", "sample_capture.pcap")
-    generate_sample_pcap(sample_path)
-    benchmark_throughput(num_packets=10_000)
+    benchmark_throughput()
